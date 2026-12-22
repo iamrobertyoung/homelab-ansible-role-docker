@@ -1,0 +1,22 @@
+---
+- name: Inspect the host
+  ansible.builtin.shell: |
+    set -euo pipefail
+    containerd config dump 2>/dev/null | grep -Fx "root = '{{ expect_root }}'"
+    pid=$(systemctl show -p MainPID --value containerd)
+    [ -n "$(find "/proc/$pid/fd" -lname '{{ expect_root }}/io.containerd.metadata.v1.bolt/meta.db')" ]
+    docker info >/dev/null
+    for unit in containerd docker.socket docker app after-app; do systemctl is-active "$unit"; done
+    docker inspect -f '{% raw %}{{.State.Running}} {{.Id}} {{.Image}}{% endraw %}' kept once | diff - /root/containers
+    [ "$(docker compose -p app ps -q | wc -l)" -eq 1 ]
+    docker run --rm --pull never -v data:/data "$(cat /root/image)" cat /data/file | grep -Fx volume
+    docker exec kept cat /layer/a | grep -Fx layer
+    docker exec kept stat -c %h /layer/a | grep -Fx 2
+    docker exec kept stat -c '%u %a' /layer/b | grep -Fx '1234 640'
+    [ -z "$(docker exec kept ls -A /var/spool)" ]
+    [ -z "$(ls -d /var/lib/ansible-role-docker* /etc/containerd/*.ansible-role-docker 2>/dev/null)" ]
+    [ -z "$(ls -d /run/systemd/system/*docker* 2>/dev/null)" ]
+    [ -z "$(find /var/lib/containerd /var/lib/docker -name .copied-by-ansible-role-docker)" ]
+  args:
+    executable: /bin/bash
+  changed_when: false

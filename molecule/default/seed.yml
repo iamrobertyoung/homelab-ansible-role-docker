@@ -1,0 +1,70 @@
+---
+- name: Give the host something to move
+  hosts: docker-role-move
+  become: true
+  tasks:
+    - name: Assert the unset variable left containerd's configuration alone
+      ansible.builtin.command: dpkg --verify containerd.io
+      register: package_files
+      changed_when: false
+      failed_when: "'/etc/containerd' in package_files.stdout"
+
+    - name: Write a compose project
+      ansible.builtin.copy:
+        dest: /root/compose.yml
+        mode: "0644"
+        content: |
+          services:
+            app:
+              image: busybox:1.37
+              command: sleep 1d
+              stop_grace_period: 1s
+              restart: unless-stopped
+
+    - name: Write a unit that requires docker and one that requires that unit
+      ansible.builtin.shell: |
+        cat >/etc/systemd/system/app.service <<'EOF'
+        [Unit]
+        Requires=docker.service
+        After=docker.service
+        [Service]
+        ExecStart=/usr/bin/docker compose -p app -f /root/compose.yml up
+        ExecStop=/usr/bin/docker compose -p app -f /root/compose.yml down
+        EOF
+        cat >/etc/systemd/system/after-app.service <<'EOF'
+        [Unit]
+        Requires=app.service
+        After=app.service
+        [Service]
+        ExecStart=/usr/bin/sleep infinity
+        EOF
+        systemctl daemon-reload
+      changed_when: true
+
+    - name: Start an image, containers, a volume and the units
+      ansible.builtin.shell: |
+        set -eu
+        docker pull -q busybox:1.37
+        docker image inspect -f '{% raw %}{{.Id}}{% endraw %}' busybox:1.37 >/root/image
+        docker run --rm -v data:/data busybox:1.37 sh -c 'echo volume >/data/file'
+        docker run -d --init --name kept --restart unless-stopped busybox:1.37 sleep 1d
+        docker run -d --init --name once --restart no busybox:1.37 sleep 1d
+        docker exec kept sh -c 'mkdir /layer; cd /layer; echo layer >a; ln a hard; touch b; chown 1234 b; chmod 640 b'
+        # hides /var/spool/mail of the image with an extended attribute of the layer
+        docker exec kept sh -c 'rm -r /var/spool/mail /var/spool; mkdir /var/spool'
+        docker inspect -f '{% raw %}{{.State.Running}} {{.Id}} {{.Image}}{% endraw %}' kept once >/root/containers
+        systemctl start app after-app
+        systemctl show -p InvocationID docker containerd app after-app >/root/invocations
+      changed_when: true
+
+    - name: Create the directory for the setting converge.yml reads
+      ansible.builtin.file:
+        path: /etc/ansible/facts.d
+        state: directory
+        mode: "0755"
+
+    - name: Set containerd's root for the check run that follows
+      ansible.builtin.copy:
+        dest: /etc/ansible/facts.d/docker_role.fact
+        content: '{"root": "/var/lib/docker/containerd"}'
+        mode: "0644"

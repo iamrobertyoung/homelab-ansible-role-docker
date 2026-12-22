@@ -1,0 +1,49 @@
+---
+- name: Check the containerd root is a plain absolute path
+  ansible.builtin.assert:
+    that:
+      - docker_containerd_root is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
+    fail_msg: "docker_containerd_root must be an absolute path without a trailing slash, spaces or dot directories"
+
+- name: Read containerd's root
+  become: true
+  # only this line leaves the host, because the configuration can hold registry credentials
+  ansible.builtin.shell: |
+    set -o pipefail
+    containerd config dump | grep '^root = '
+  args:
+    executable: /bin/bash
+  register: docker_containerd_config
+  check_mode: false
+  changed_when: false
+  # a check run on a host without docker has only pretended to install containerd
+  failed_when: docker_containerd_config.rc != 0 and not ansible_check_mode
+
+- name: Look for a move that was interrupted
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/ansible-role-docker-containerd-root-move/units
+  register: docker_containerd_interrupted
+
+- name: Move containerd to its new root
+  when: >-
+    docker_containerd_interrupted.stat.exists or
+    docker_containerd_config.stdout | default('')
+    is not search("(?m)^root = ['\"]" ~ docker_containerd_root | regex_escape ~ "['\"]$")
+  block:
+    - name: Report the move a check run leaves out
+      ansible.builtin.debug:
+        msg: "containerd's data would move to {{ docker_containerd_root }}"
+      when: ansible_check_mode
+      changed_when: true
+
+    - name: Stop docker, copy containerd's data, switch to it and start docker again
+      become: true
+      ansible.builtin.command:
+        cmd: "bash -s -- {{ docker_containerd_root }}"
+        stdin: "{{ lookup('ansible.builtin.file', 'move-containerd-root.sh') }}"
+      # async detaches the move from the connection, so losing that does not stop it half way
+      async: 86400
+      poll: 5
+      when: not ansible_check_mode
+      changed_when: true

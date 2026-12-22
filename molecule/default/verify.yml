@@ -39,3 +39,19 @@
       ansible.builtin.assert:
         that:
           - docker_service.status.ActiveState == 'active'
+
+    - name: Read containerd's root
+      ansible.builtin.command: containerd config dump
+      register: containerd_config
+      changed_when: false
+
+    - name: Assert containerd uses the expected root
+      ansible.builtin.assert:
+        that:
+          - "'root = ' ~ quote ~ expected[inventory_hostname] ~ quote in containerd_config.stdout_lines"
+      vars:
+        quote: "'"
+        expected:
+          docker-role-unset: /var/lib/containerd
+          docker-role-fresh: /var/lib/docker/containerd
+          docker-role-move: /var/lib/docker/third

@@ -23,6 +23,10 @@
       - docker-compose-plugin
     state: present
 
+- name: Keep containerd's data in docker_containerd_root
+  ansible.builtin.import_tasks: containerd_root.yml
+  when: docker_containerd_root | length > 0
+
 - name: Configure Docker daemon to use syslog logging
   become: true
   # before ansible-core 2.19, copy content that looks like JSON is written compact, changing it every run
