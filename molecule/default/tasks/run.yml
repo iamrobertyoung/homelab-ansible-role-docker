@@ -1,0 +1,24 @@
+---
+- name: Run the role with containerd_root
+  vars:
+    docker_containerd_root: "{{ containerd_root }}"
+  block:
+    - name: Apply the role
+      ansible.builtin.include_role:
+        name: robertyoung.docker
+
+    - name: Record that the run passed
+      ansible.builtin.set_fact:
+        role_failed: false
+        role_error: ""
+  rescue:
+    - name: Record that the run failed
+      ansible.builtin.set_fact:
+        role_failed: true
+        role_error: "{{ ansible_failed_result.stderr | default('') }}"
+
+- name: Assert the run ended as expected
+  ansible.builtin.assert:
+    that:
+      - role_failed == (expect_failure | default(false))
+      - (expect_error | default('')) in role_error

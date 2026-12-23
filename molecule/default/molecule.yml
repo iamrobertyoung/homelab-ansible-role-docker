@@ -3,7 +3,8 @@ driver:
   name: docker
 
 platforms:
-  - name: debian12
+  - &platform
+    name: docker-role-unset
     image: geerlingguy/docker-debian12-ansible:latest
     command: ""
     volumes:
@@ -11,16 +12,49 @@ platforms:
     cgroupns_mode: host
     privileged: true
     pre_build_image: true
+    # overlay layers cannot sit on the container's own overlay filesystem
     tmpfs:
       - /run
       - /tmp
+      - /var/lib/containerd
+      - /var/lib/docker
+  - <<: *platform
+    name: docker-role-fresh
+  - <<: *platform
+    name: docker-role-move
 
 provisioner:
   name: ansible
   playbooks:
     prepare: prepare.yml
     converge: converge.yml
+    side_effect: side_effect.yml
     verify: verify.yml
+  inventory:
+    host_vars:
+      docker-role-fresh:
+        docker_containerd_root: /var/lib/docker/containerd
+      docker-role-move:
+        docker_containerd_root: "{{ (ansible_facts['ansible_local']['docker_role'] | default({})).root | default('') }}"
 
 verifier:
   name: ansible
+
+scenario:
+  test_sequence:
+    - dependency
+    - cleanup
+    - destroy
+    - syntax
+    - create
+    - prepare
+    - converge
+    - idempotence
+    - side_effect seed.yml
+    - check
+    - side_effect side_effect.yml
+    - idempotence
+    - check
+    - verify
+    - cleanup
+    - destroy

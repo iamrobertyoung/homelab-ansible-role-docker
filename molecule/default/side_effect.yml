@@ -1,0 +1,350 @@
+---
+- name: Move containerd's root
+  hosts: docker-role-move
+  become: true
+  vars:
+    first: /var/lib/docker/containerd
+    second: /var/lib/docker/moved/containerd
+    stuck: /var/lib/docker/stuck
+    third: /var/lib/docker/third
+    state: /var/lib/ansible-role-docker-containerd-root-move
+  tasks:
+    - name: Assert the check run changed nothing
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show -p InvocationID docker containerd app after-app | diff - /root/invocations
+        [ -z "$(dpkg --verify containerd.io | grep /etc/containerd)" ]
+        [ ! -e {{ first }} ]
+        [ ! -e {{ state }} ]
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Refuse a target that is too small
+      ansible.builtin.shell: |
+        set -eu
+        mkdir -p /mnt/small /mnt/no-inodes /mnt/taken
+        mount -t tmpfs -o size=64k tmpfs /mnt/small
+        mount -t tmpfs -o nr_inodes=1 tmpfs /mnt/no-inodes
+        echo theirs >/mnt/taken/file
+        echo theirs >/etc/containerd/config.toml.candidate
+      changed_when: true
+    - name: Run with the small target
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: /mnt/small/containerd, expect_failure: true, expect_error: bytes}
+    - name: Refuse a target without free inodes
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: /mnt/no-inodes/containerd, expect_failure: true, expect_error: inodes}
+    - name: Refuse a target someone else made
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: /mnt/taken, expect_failure: true, expect_error: /mnt/taken already exists}
+
+    - name: Run a task that docker does not know about
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker save busybox:1.37 | ctr -n other images import -
+        # the hosts of parallel runs share one cgroup tree, so the name has to differ between them
+        ctr -n other run --null-io -d docker.io/library/busybox:1.37 "$(hostname)" sleep 1d
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Refuse to stop a task that docker does not know about
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}", expect_failure: true, expect_error: namespace other}
+    - name: Assert the task is still running
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ctr -n other tasks ls | grep RUNNING
+        ctr -n other tasks rm --force "$(hostname)" || true
+        ctr -n other containers rm "$(hostname)"
+        [ -z "$(ctr -n other tasks ls --quiet)" ]
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Leave a file in the state directory
+      ansible.builtin.shell: mkdir {{ state }} && echo theirs >{{ state }}/file
+      changed_when: true
+    - name: Refuse a target below the state directory
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ state }}/containerd", expect_failure: true, expect_error: overlap}
+    - name: Assert nothing was stopped or removed
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show -p InvocationID docker containerd app after-app | diff - /root/invocations
+        cat /mnt/taken/file /etc/containerd/config.toml.candidate {{ state }}/file | uniq -c | grep -x ' *3 theirs'
+        rm -r /etc/containerd/config.toml.candidate {{ state }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Assert the old root is in use after the refusals
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: /var/lib/containerd}
+
+    - name: Make the copy fail half way
+      ansible.builtin.copy:
+        dest: /usr/local/bin/cp
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          case "$*" in *--preserve=xattr*) ;; *) exec /usr/bin/cp "$@" ;; esac
+          /usr/bin/cp -a /var/lib/containerd/io.containerd.metadata.v1.bolt "{{ first }}.partial/"
+          exit 1
+    - name: Run with the failing copy
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}", expect_failure: true}
+    - name: Assert the old root is in use after the failed copy
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: /var/lib/containerd}
+    - name: Assert the failed copy is gone
+      ansible.builtin.shell: "[ ! -e {{ first }} ] && [ ! -e {{ first }}.partial ]"
+      changed_when: false
+
+    - name: Write to a container on the new root and then make the unit fail
+      ansible.builtin.shell: |
+        rm /usr/local/bin/cp
+        cat >/usr/local/bin/fail-on-new-root <<'EOF'
+        #!/bin/sh
+        grep -q '^root.*{{ first }}"' /etc/containerd/config.toml || exit 0
+        docker start kept
+        docker exec kept sh -c 'echo written-on-new-root >/layer/new'
+        exit 1
+        EOF
+        chmod +x /usr/local/bin/fail-on-new-root
+        mkdir /etc/systemd/system/app.service.d
+        printf '[Service]\nExecStartPre=/usr/local/bin/fail-on-new-root\n' \
+          >/etc/systemd/system/app.service.d/fail.conf
+        systemctl daemon-reload
+      changed_when: true
+    - name: Run with the failing unit
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}", expect_failure: true, expect_error: "{{ first }} is kept"}
+    - name: Assert the old root is in use after the failed start
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: /var/lib/containerd}
+    - name: Record the units before the refused rerun
+      ansible.builtin.shell: |
+        set -eu
+        systemctl show -p InvocationID docker containerd app after-app >/root/invocations
+      changed_when: true
+    - name: Refuse to move onto the kept copy
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}", expect_failure: true, expect_error: "{{ first }} already exists"}
+    - name: Assert nothing was stopped, the copy has the write and the old root does not
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show -p InvocationID docker containerd app after-app | diff - /root/invocations
+        snapshots=io.containerd.snapshotter.v1.overlayfs/snapshots
+        grep -Fx written-on-new-root {{ first }}/$snapshots/*/fs/layer/new
+        [ -z "$(ls /var/lib/containerd/$snapshots/*/fs/layer/new 2>/dev/null)" ]
+        mv {{ first }} /var/lib/docker/kept-copy
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Assert the package's configuration is back
+      ansible.builtin.command: dpkg --verify containerd.io
+      register: package_files
+      changed_when: false
+      failed_when: "'/etc/containerd' in package_files.stdout"
+
+    - name: Kill the move during the copy
+      ansible.builtin.copy:
+        dest: /usr/local/bin/cp
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          case "$*" in *--preserve=xattr*) ;; *) exec /usr/bin/cp "$@" ;; esac
+          /usr/bin/cp -a /var/lib/containerd/io.containerd.metadata.v1.bolt "{{ first }}.partial/"
+          kill -9 "$PPID"
+    - name: Run with the killed copy
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}", expect_failure: true}
+    - name: Assert the units are down and the old root is configured
+      ansible.builtin.shell: |
+        set -euo pipefail
+        [ -z "$(systemctl is-active app docker containerd | grep -x active)" ]
+        ls -d {{ first }}.partial
+        containerd config dump | grep -Fx "root = '/var/lib/containerd'"
+        rm -r /usr/local/bin/cp /etc/systemd/system/app.service.d
+        systemctl daemon-reload
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Let containers outlive docker, so the rerun has to stop them itself
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: '{"live-restore": true}'
+        mode: "0644"
+    - name: Rerun after the killed copy
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ first }}"}
+    - name: Assert the first new root is in use
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: "{{ first }}"}
+    - name: Assert the old root is kept but no longer used
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ls /var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db
+        [ -z "$(grep -E '(=|:)/var/lib/containerd/' /proc/mounts | grep -v ' / ')" ]
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Stop docker while its containers keep running
+      ansible.builtin.shell: |
+        set -euo pipefail
+        # the role has replaced this setting since, and docker stops running containers when it starts without it
+        cp -p /etc/docker/daemon.json /root/daemon.json
+        echo '{"live-restore": true}' >/etc/docker/daemon.json
+        systemctl stop docker.socket docker
+        ctr -n moby tasks ls | sort >/root/tasks
+        [ "$(grep -c RUNNING /root/tasks)" -eq 2 ]
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Refuse to stop containers while docker cannot list them
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ second }}", expect_failure: true, expect_error: start docker first}
+    - name: Assert the containers kept running and start docker again
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ctr -n moby tasks ls | sort | diff - /root/tasks
+        systemctl start app after-app
+        [ -z "$(ctr -n moby tasks ls | sort | comm -13 - /root/tasks)" ]
+        mv /root/daemon.json /etc/docker/daemon.json
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Assert the first new root is in use after the refusal
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: "{{ first }}"}
+
+    - name: Kill the move between the rename and the configuration
+      ansible.builtin.copy:
+        dest: /usr/local/bin/mv
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          /usr/bin/mv "$@" || exit
+          case "$*" in *"{{ second }}") kill -9 "$PPID" ;; esac
+    - name: Run with the killed rename
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ second }}", expect_failure: true}
+    - name: Use the old root again, as after a reboot
+      ansible.builtin.shell: |
+        set -eu
+        rm /usr/local/bin/mv
+        ls {{ second }}/io.containerd.metadata.v1.bolt/meta.db
+        systemctl unmask --runtime docker.socket docker containerd
+        systemctl start docker
+        docker start kept
+        docker exec kept sh -c 'echo later >/layer/later'
+        docker tag busybox:1.37 later:1
+      changed_when: true
+    - name: Rerun after the killed rename
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ second }}"}
+    - name: Assert the second new root is in use
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: "{{ second }}"}
+    - name: Assert what changed after the interruption is there
+      ansible.builtin.shell: docker image inspect later:1 && docker exec kept grep -Fx later /layer/later
+      changed_when: false
+
+    - name: Make a unit fail once on the new root and containerd fail to stop there
+      ansible.builtin.shell: |
+        set -eu
+        cat >/usr/local/bin/fail-once <<'EOF'
+        #!/bin/sh
+        grep -q '^root.*{{ stuck }}"' /etc/containerd/config.toml && [ ! -e /root/failed ] || exit 0
+        touch /root/failed
+        exit 1
+        EOF
+        cat >/usr/local/bin/systemctl <<'EOF'
+        #!/bin/sh
+        if [ "$*" = "stop containerd.service" ]; then
+          ! grep -q '^root.*{{ stuck }}"' /etc/containerd/config.toml || exit 1
+        fi
+        exec /usr/bin/systemctl "$@"
+        EOF
+        chmod +x /usr/local/bin/fail-once /usr/local/bin/systemctl
+        mkdir /etc/systemd/system/app.service.d
+        printf '[Service]\nExecStartPre=/usr/local/bin/fail-once\n' \
+          >/etc/systemd/system/app.service.d/fail.conf
+        /usr/bin/systemctl daemon-reload
+      changed_when: true
+    - name: Run with the failing stop
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ stuck }}", expect_failure: true, expect_error: "configured to use {{ stuck }}"}
+    - name: Assert the new root is still in use and everything runs on it
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ls /root/failed {{ state }}/config.toml {{ stuck }}/io.containerd.metadata.v1.bolt/meta.db
+        rm -r /usr/local/bin/systemctl /etc/systemd/system/app.service.d
+        systemctl daemon-reload
+        for unit in containerd docker.socket docker app after-app; do systemctl is-active "$unit"; done
+        [ "$(docker inspect -f '{% raw %}{{.State.Running}}{% endraw %}' kept once | sort -u)" = true ]
+        pid=$(systemctl show -p MainPID --value containerd)
+        [ -n "$(find "/proc/$pid/fd" -lname '{{ stuck }}/io.containerd.metadata.v1.bolt/meta.db')" ]
+        containerd config dump | grep -Fx "root = '{{ stuck }}'"
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Rerun after the failed stop
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ stuck }}"}
+    - name: Assert the new root is in use after the rerun
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: "{{ stuck }}"}
+
+    - name: Kill the move between the configuration and the start
+      ansible.builtin.copy:
+        dest: /usr/local/bin/systemctl
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          if [ "$1" = unmask ]; then kill -9 "$PPID"; fi
+          exec /usr/bin/systemctl "$@"
+    - name: Run with the killed start
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ third }}", expect_failure: true}
+    - name: Assert the units are down and the new root is configured
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm /usr/local/bin/systemctl
+        [ -z "$(systemctl is-active app docker containerd | grep -x active)" ]
+        containerd config dump | grep -Fx "root = '{{ third }}'"
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Make a unit fail to start on the rerun
+      ansible.builtin.shell: |
+        mkdir /etc/systemd/system/app.service.d
+        printf '[Service]\nExecStartPre=/bin/false\n' >/etc/systemd/system/app.service.d/fail.conf
+        systemctl daemon-reload
+      changed_when: true
+    - name: Rerun after the killed start with the failing unit
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ third }}", expect_failure: true}
+    - name: Assert the new root, which the host may have used since, is kept
+      ansible.builtin.shell: |
+        set -euo pipefail
+        containerd config dump | grep -Fx "root = '{{ third }}'"
+        docker exec kept cat /layer/a | grep -Fx layer
+        rm -r /etc/systemd/system/app.service.d
+        systemctl daemon-reload
+      args:
+        executable: /bin/bash
+      changed_when: true
+    - name: Rerun after the killed start
+      ansible.builtin.include_tasks: tasks/run.yml
+      vars: {containerd_root: "{{ third }}"}
+    - name: Assert the third new root is in use
+      ansible.builtin.include_tasks: tasks/assert_host.yml
+      vars: {expect_root: "{{ third }}"}
+    - name: Keep the third root for the idempotence and check runs that follow
+      ansible.builtin.copy:
+        dest: /etc/ansible/facts.d/docker_role.fact
+        content: '{"root": "{{ third }}"}'
+        mode: "0644"
